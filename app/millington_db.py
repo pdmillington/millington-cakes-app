@@ -2320,26 +2320,27 @@ def _next_lote_number(sb, prod_date: "date") -> str:
     """
     Generate the next sequential lote number for a given date.
     Format: MC-YYMMDD-XXX  (XXX = 001, 002, …)
-    Uses a date-range filter instead of LIKE to avoid Cloudflare edge issues
-    with % wildcards in query parameters.
+
+    Looks at the lote numbers already issued, not at production dates: a lote
+    keeps its number when its date is corrected, so the two can differ. Takes
+    the highest suffix + 1, so gaps are never refilled. Uses a range filter
+    instead of LIKE to avoid Cloudflare edge issues with % wildcards.
     """
-    import datetime as _dt
-    date_str  = prod_date.strftime("%y%m%d")
-    prefix    = f"MC-{date_str}-"
-    day_start = _dt.datetime.combine(prod_date, _dt.time.min).isoformat()
-    day_end   = _dt.datetime.combine(prod_date, _dt.time.max).isoformat()
-    existing  = (
+    prefix   = f"MC-{prod_date.strftime('%y%m%d')}-"
+    existing = (
         sb.table("production_runs")
           .select("lote_number")
-          .gte("production_date", day_start)
-          .lte("production_date", day_end)
+          .gte("lote_number", f"{prefix}000")
+          .lte("lote_number", f"{prefix}999")
           .execute()
           .data or []
     )
-    # Count only rows that actually have the expected prefix (guard against
-    # multiple runs on the same date from different sources)
-    count = sum(1 for r in existing if (r.get("lote_number") or "").startswith(prefix))
-    return f"{prefix}{count + 1:03d}"
+    suffixes = [
+        int(tail) for r in existing
+        if (lote := r.get("lote_number") or "").startswith(prefix)
+        and (tail := lote[len(prefix):]).isdigit()
+    ]
+    return f"{prefix}{max(suffixes, default=0) + 1:03d}"
  
  
 def save_production_run(
@@ -2386,11 +2387,19 @@ def save_production_run(
     }
     if elaborated_by is not None:
         run_row["elaborated_by"] = elaborated_by.strip() or None
-    result = (
-        sb.table("production_runs")
-          .insert(run_row)
-          .execute()
-    )
+    for attempt in range(3):
+        try:
+            result = (
+                sb.table("production_runs")
+                  .insert(run_row)
+                  .execute()
+            )
+            break
+        except Exception as e:
+            # Someone else saved the same number a moment ago: take the next one.
+            if attempt == 2 or "production_runs_lote_number_key" not in str(e):
+                raise
+            lote = run_row["lote_number"] = _next_lote_number(sb, prod_date)
     saved = (result.data or [{}])[0]
     run_id = saved["id"]
  
