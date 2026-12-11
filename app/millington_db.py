@@ -22,7 +22,7 @@ from rapidfuzz import process, fuzz
 load_dotenv()
 
 # SKU pattern embedded in Holded product names e.g. "Cookie Box - CO-03-DC-GW"
-_SKU_RE = re.compile(r'\b([A-Z]{2}-\d{2}-[A-Z]{2}-[A-Z]{2,4}(?:-[A-Z]{2})?)\b')
+_SKU_RE = re.compile(r'\b([A-Z]{2}-\d{2}-[A-Z0-9]{2}-[A-Z]{2,4}(?:-[A-Z]{2})?)\b')
  
 # Spanish month name → month number
 _MONTHS_ES = {
@@ -2195,6 +2195,12 @@ def get_upload_status() -> dict:
 # =============================================================================
  
 def parse_inventory_excel(file_bytes: bytes) -> list[dict]:
+    return parse_inventory_excel_report(file_bytes)[0]
+
+
+def parse_inventory_excel_report(file_bytes: bytes) -> tuple[list[dict], list[dict]]:
+    """Read a Holded inventory export. Returns (products, skipped), where skipped
+    lists the rows that were left out: [{row, sku, name, reason}]."""
     import openpyxl
     from io import BytesIO
 
@@ -2220,7 +2226,7 @@ def parse_inventory_excel(file_bytes: bytes) -> list[dict]:
     price_col = headers.index('SUBTOTAL') if 'SUBTOTAL' in headers else sku_col + 4
 
     SKU_RE = re.compile(
-        r'^[A-Z]{2}-?\d{2}-?[A-Z]{2}-?[A-Z]{2,4}(?:-[A-Z]{2,4})?$'
+        r'^[A-Z]{2}-?\d{2}-?[A-Z0-9]{2}-?[A-Z]{2,4}(?:-[A-Z]{2,4})?$'
     )
 
     def _normalise_sku(raw: str) -> str | None:
@@ -2231,29 +2237,50 @@ def parse_inventory_excel(file_bytes: bytes) -> list[dict]:
         s = s[:2].replace('0', 'O') + s[2:]
         if SKU_RE.match(s):
             return s
-        m = re.match(r'^([A-Z]{2})(\d{2})([A-Z]{2})([A-Z]{2,4})(?:([A-Z]{2,4}))?$', s)
+        m = re.match(r'^([A-Z]{2})(\d{2})([A-Z0-9]{2})([A-Z]{2,4})(?:([A-Z]{2,4}))?$', s)
         if m:
             parts = [p for p in m.groups() if p]
             return '-'.join(parts)
         return None
 
     seen: dict[tuple, dict] = {}
+    skipped: list[dict] = []
     skip_names = {'informe creado', 'none', ''}
 
     def _cell(row, col):
         return row[col] if col < len(row) else None
 
-    for row in rows[header_idx + 1:]:
-        if not row or not _cell(row, sku_col):
+    for offset, row in enumerate(rows[header_idx + 1:], start=header_idx + 2):
+        if not row or all(c in (None, '') for c in row):
             continue
-        raw_sku  = str(_cell(row, sku_col)).strip()
+        raw_sku  = str(_cell(row, sku_col)).strip() if _cell(row, sku_col) else ''
         raw_name = str(_cell(row, name_col)).strip() if _cell(row, name_col) else ''
 
-        if not raw_name or raw_name.lower() in skip_names:
+        if raw_name.lower().startswith('informe creado') or raw_name.lower() in skip_names - {''}:
+            continue                                  # footer line
+        if not raw_name and not raw_sku:
             continue
 
-        sku = _normalise_sku(raw_sku)
+        def _skip(reason):
+            skipped.append({'row': offset, 'sku': raw_sku, 'name': raw_name, 'reason': reason})
+
+        if not raw_sku:
+            _skip("sin SKU")
+            continue
+        if not raw_name:
+            _skip("sin nombre")
+            continue
+
+        # Newer exports can list several variants' SKUs in one cell.
+        tokens = [t for t in re.split(r'[,;\s]+', raw_sku) if t]
+        skus   = {_normalise_sku(t) for t in tokens}
+        if len(skus) > 1:
+            _skip(f"{len(skus)} SKUs distintos en una fila con un solo precio: se omite para no "
+                  "sobrescribir los precios por variante")
+            continue
+        sku = skus.pop()
         if not sku:
+            _skip("formato de SKU no reconocido")
             continue
 
         raw_price = _cell(row, price_col)
@@ -2270,7 +2297,7 @@ def parse_inventory_excel(file_bytes: bytes) -> list[dict]:
                 'price_ex_vat': price,
             }
 
-    return list(seen.values())
+    return list(seen.values()), skipped
  
  
 def upsert_holded_products(rows: list[dict]) -> int:

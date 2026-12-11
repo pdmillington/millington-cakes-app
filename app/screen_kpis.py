@@ -54,7 +54,7 @@ TARGET_RAMP    = [1.2, 1.2, 1.6, 1.6, 2.0, 2.0, 2.4, 2.4, 2.4, 2.4, 2.4, 2.4]
 ALTO_THRESHOLD = 2.0
 
 FUZZY_THRESHOLD = 78
-SKU_RE = re.compile(r'\b([A-Z]{2}-\d{2}-[A-Z]{2}-[A-Z]{2,4}(?:-[A-Z]{2})?)\b')
+SKU_RE = re.compile(r'\b([A-Z]{2}-\d{2}-[A-Z0-9]{2}-[A-Z]{2,4}(?:-[A-Z]{2})?)\b')
 
 # Brand colours
 C_BLUE    = "#3A7FBF"
@@ -1054,13 +1054,24 @@ def _tab_data():
     )
     if st.button("⬆️ Subir inventario", type="primary", disabled=file_inv is None):
         try:
-            rows = db.parse_inventory_excel(file_inv.read())
-            n    = db.upsert_holded_products(rows)
-            st.success(f"✓ Catálogo actualizado: {n} productos subidos")
+            rows, skipped = db.parse_inventory_excel_report(file_inv.read())
+            n = db.upsert_holded_products(rows)
+            st.session_state["_inventory_result"] = {"n": n, "skipped": skipped}
             st.cache_data.clear()
             st.rerun()
         except Exception as e:
             st.error(f"Error al procesar inventario: {e}")
+
+    result = st.session_state.get("_inventory_result")
+    if result:
+        st.success(f"✓ Catálogo actualizado: {result['n']} productos subidos")
+        if result["skipped"]:
+            st.warning(f"{len(result['skipped'])} filas del fichero no se han subido "
+                       "(sus datos anteriores se mantienen):")
+            st.dataframe(
+                pd.DataFrame(result["skipped"]).rename(columns={
+                    "row": "Fila Excel", "sku": "SKU", "name": "Nombre", "reason": "Motivo"}),
+                hide_index=True, width='stretch')
 
     # Show current catalogue summary
     products = db.get_holded_products()
