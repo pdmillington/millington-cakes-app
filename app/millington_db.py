@@ -2202,14 +2202,22 @@ def parse_inventory_excel(file_bytes: bytes) -> list[dict]:
     ws   = wb.active
     rows = list(ws.iter_rows(values_only=True))
 
-    header_idx = None
+    # Find the header row and read the columns from it. Holded has moved them
+    # before (SKU first, then SKU fourth), so nothing is assumed about position.
+    header_idx = sku_col = None
     for i, row in enumerate(rows):
-        if row and str(row[0]).strip().upper() == 'SKU':
-            header_idx = i
+        cells = [str(c).strip().upper() if c is not None else '' for c in row or ()]
+        if 'SKU' in cells:
+            header_idx, sku_col = i, cells.index('SKU')
             break
 
     if header_idx is None:
         raise ValueError("No se encontró la fila de cabecera 'SKU' en el fichero.")
+
+    headers  = [str(c).strip().upper() if c is not None else '' for c in rows[header_idx]]
+    name_col = headers.index('NOMBRE') if 'NOMBRE' in headers else sku_col + 1
+    # Price ex-VAT: 'Subtotal' in the current export, 5th column in the old one.
+    price_col = headers.index('SUBTOTAL') if 'SUBTOTAL' in headers else sku_col + 4
 
     SKU_RE = re.compile(
         r'^[A-Z]{2}-?\d{2}-?[A-Z]{2}-?[A-Z]{2,4}(?:-[A-Z]{2,4})?$'
@@ -2232,12 +2240,15 @@ def parse_inventory_excel(file_bytes: bytes) -> list[dict]:
     seen: dict[tuple, dict] = {}
     skip_names = {'informe creado', 'none', ''}
 
+    def _cell(row, col):
+        return row[col] if col < len(row) else None
+
     for row in rows[header_idx + 1:]:
-        if not row or not row[0]:
+        if not row or not _cell(row, sku_col):
             continue
-        raw_sku  = str(row[0]).strip() if row[0] else ''
-        raw_name = str(row[1]).strip() if row[1] else ''
-        
+        raw_sku  = str(_cell(row, sku_col)).strip()
+        raw_name = str(_cell(row, name_col)).strip() if _cell(row, name_col) else ''
+
         if not raw_name or raw_name.lower() in skip_names:
             continue
 
@@ -2245,8 +2256,9 @@ def parse_inventory_excel(file_bytes: bytes) -> list[dict]:
         if not sku:
             continue
 
+        raw_price = _cell(row, price_col)
         try:
-            price = float(row[4]) if row[4] and str(row[4]) not in ('-', 'None') else None
+            price = float(raw_price) if raw_price and str(raw_price) not in ('-', 'None') else None
         except (TypeError, ValueError):
             price = None
 
