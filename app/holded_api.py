@@ -24,7 +24,7 @@ import re
 import time
 import requests
 import streamlit as st
-from datetime import datetime, timezone
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 _MADRID = ZoneInfo("Europe/Madrid")
@@ -111,7 +111,7 @@ def get_current_month_supplement(force_refresh: bool = False) -> dict:
     ):
         return st.session_state[cache_key]
 
-    today        = datetime.now(tz=timezone.utc)
+    today        = datetime.now(tz=_MADRID)
     current_year = today.year
     current_month= today.month
 
@@ -122,7 +122,9 @@ def get_current_month_supplement(force_refresh: bool = False) -> dict:
     try:
         for doc_type in _DOC_TYPES:
             for doc in _fetch_all_pages(doc_type):
-                d = datetime.fromtimestamp(doc.get("date", 0), tz=timezone.utc)
+                # Holded stamps a date as midnight Madrid time, which is the
+                # previous day in UTC: the 1st would land in the month before.
+                d = datetime.fromtimestamp(doc.get("date", 0), tz=_MADRID)
                 if d.year != current_year or d.month != current_month:
                     continue
 
