@@ -101,13 +101,15 @@ def receipt_title(r: dict) -> str:
 
 
 def collect(year: int, month: int, runs: list[dict], receipts: list[dict],
-            revisions: list[dict], links: list[dict] | None = None) -> dict:
+            revisions: list[dict], links: list[dict] | None = None,
+            prints: list[dict] | None = None) -> dict:
     """Everything the report shows, for one month.
 
     runs / receipts / revisions are the full tables (voided records included):
     older records are needed to resolve albaranes and component links.
     """
     links = links or []
+    prints = prints or []
     runs_by_id     = {str(r["id"]): r for r in runs}
     receipts_by_id = {str(r["id"]): r for r in receipts}
 
@@ -186,6 +188,23 @@ def collect(year: int, month: int, runs: list[dict], receipts: list[dict],
                 "received": ", ".join(sorted({_day(m.get("receipt_date")) for m in matches})) or "—",
             })
 
+    # ---- forward traceability: who the labels of each lote were made for ----
+    live_lotes = {r.get("lote_number"): r for r in live_runs}
+    forward = []
+    for pr in sorted(prints, key=lambda x: str(x.get("printed_at"))):
+        run = live_lotes.get(pr.get("lote_number"))
+        if run is None:
+            continue
+        forward.append({
+            "lote": pr.get("lote_number"), "product": run.get("recipe_name"),
+            "date": _day(run.get("production_date")),
+            "client": pr.get("client_name") or "(sin destinatario en la etiqueta)",
+            "address": " · ".join((pr.get("address_text") or "").split("\n")) or "—",
+            "boxes": pr.get("n_labels"), "printed": _local(pr.get("printed_at"))[:10],
+        })
+    lotes_with_client = {f["lote"] for f in forward if not f["client"].startswith("(")}
+    final_lotes = [r.get("lote_number") for r in live_runs if not r.get("is_component_run")]
+
     # ---- corrections and voids ------------------------------------------
     def record_date(rev):
         rec = (runs_by_id if rev.get("record_table") == "production_runs"
@@ -238,6 +257,11 @@ def collect(year: int, month: int, runs: list[dict], receipts: list[dict],
                 flag("Producto refrigerado/congelado sin temperatura medida",
                      f"{t} ({it.get('product_name')})")
 
+    if prints:
+        for lote in final_lotes:
+            if lote not in lotes_with_client:
+                flag("Lote de producto final sin destinatario registrado en etiquetas",
+                     run_title(live_lotes[lote]))
     completeness = [{"issue": k, "count": len(v), "records": v} for k, v in issues.items()]
     flagged_records = len({x for v in issues.values() for x in v})
 
@@ -262,7 +286,9 @@ def collect(year: int, month: int, runs: list[dict], receipts: list[dict],
         "no_activity":       not live_rec and not live_runs,
     }
     return {"year": year, "month": month, "runs": runs_m, "receipts": rec_m,
-            "deviations": deviations, "trace": trace, "revisions": revs_m,
+            "deviations": deviations, "trace": trace, "forward": forward,
+            "forward_missing": [l for l in final_lotes if l not in lotes_with_client],
+            "prints_recorded": bool(prints), "revisions": revs_m,
             "completeness": completeness, "summary": summary}
 
 
@@ -439,10 +465,22 @@ def build_pdf(data: dict, prepared_by: str, generated_at: datetime | None = None
             [3.0, 1.9, 4.2, 5.0, 4.5, 4.8, 3.3]))
     else:
         story.append(none_line("Sin elaboraciones con ingredientes registrados."))
-    story.append(Paragraph(escape(
-        "Trazabilidad hacia adelante: el número de lote figura en las etiquetas de las cajas "
-        "(«Imprimir etiquetas»). El cliente destinatario no se registra en el sistema."),
-        ps("fw", size=8, color=mid, sb=3)))
+    story.append(Paragraph(escape("Trazabilidad hacia adelante: destinatarios de cada lote"),
+                           ps("fh", font=bold, size=10, sb=8, sa=3)))
+    if data["forward"]:
+        story.append(table(
+            ["Lote", "Producto", "Elaborado", "Cliente", "Dirección", "Cajas", "Etiquetas generadas"],
+            [[P(x["lote"]), P(x["product"]), P(x["date"]), P(x["client"]), P(x["address"]),
+              P(x["boxes"]), P(x["printed"])] for x in data["forward"]],
+            [3.0, 4.2, 2.0, 5.0, 8.0, 1.4, 3.1]))
+    else:
+        story.append(none_line("Sin destinatarios registrados para los lotes de este mes."))
+    note = ("El destinatario consta desde que se imprime en la etiqueta: se registra al generarla. "
+            "Las producciones sin destinatario registrado figuran en el control de completitud (apartado 7)."
+            if data["prints_recorded"] else
+            "El número de lote figura en las etiquetas de las cajas («Imprimir etiquetas»). "
+            "El cliente destinatario no se registra en el sistema.")
+    story.append(Paragraph(escape(note), ps("fw", size=8, color=mid, sb=3)))
 
     # ---- 6. corrections --------------------------------------------------
     story.append(heading("6. Correcciones y anulaciones de registros"))
@@ -544,7 +582,12 @@ def build_xlsx(data: dict) -> bytes:
     for x in data["trace"]:
         wt.append([x["lote"], x["date"], x["product"], x["input"], x["albaran"], x["supplier"], x["received"]])
 
-    for sheet in (ws, wt):
+    wf = wb.create_sheet("Destinatarios")
+    wf.append(["Lote", "Producto", "Elaborado", "Cliente", "Dirección", "Cajas", "Etiquetas generadas"])
+    for x in data["forward"]:
+        wf.append([x["lote"], x["product"], x["date"], x["client"], x["address"], x["boxes"], x["printed"]])
+
+    for sheet in (ws, wt, wf):
         for cell in sheet[1]:
             cell.font = Font(bold=True)
     out = io.BytesIO()
@@ -591,7 +634,8 @@ def render_tab():
         with st.spinner("Preparando informe…"):
             runs = db.get_all_production_runs()
             data = collect(year, month, runs, db.get_all_goods_receipts(), db.get_all_revisions(),
-                           db.get_component_links([r["id"] for r in runs]))
+                           db.get_component_links([r["id"] for r in runs]),
+                           db.get_all_label_prints())
             name, blob = build_zip(data, who)
         st.session_state["mr_result"] = {"key": key, "name": name, "zip": blob,
                                          "summary": data["summary"]}

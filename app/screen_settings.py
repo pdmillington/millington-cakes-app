@@ -410,6 +410,35 @@ def screen_settings():
 
     st.divider()
 
+    # ── Delivery addresses (printed on the box labels) ───────────────────────
+    st.markdown("### Direcciones de entrega")
+    st.caption("Nombre y dirección que se imprimen en la parte superior de la etiqueta, para el "
+               "transportista. Un cliente puede tener varias direcciones. Se desactivan, no se borran.")
+    ready = db.delivery_schema_ready()
+    if not ready:
+        st.warning("Falta aplicar la migración `migrations/2026-12-16_delivery_addresses.sql` "
+                   "para guardar direcciones.")
+    for a in db.get_delivery_addresses(active_only=False):
+        active = st.checkbox(f"{a['client_name']} — {a['address_label']}: "
+                             f"{a['address'].replace(chr(10), ' · ')}",
+                             value=a.get("active", True), key=f"deliv_active_{a['id']}")
+        if active != a.get("active", True):
+            db.set_delivery_address_active(a["id"], active)
+            st.rerun()
+    with st.expander("➕ Añadir dirección", expanded=False):
+        d1, d2 = st.columns(2)
+        d_name  = d1.text_input("Cliente", key="deliv_new_name")
+        d_label = d2.text_input("Nombre de la dirección", value="Principal", key="deliv_new_label")
+        d_addr  = st.text_area("Dirección (calle, código postal y ciudad)", key="deliv_new_addr", height=90)
+        if st.button("Guardar dirección", key="deliv_add", disabled=not ready):
+            try:
+                db.save_delivery_address(d_name, d_label, d_addr)
+                st.rerun()
+            except Exception as e:
+                st.error(str(e))
+
+    st.divider()
+
     # ── Data ──────────────────────────────────────────────────────────────────
     st.markdown("### Data")
     st.caption("Connected to Supabase")

@@ -1209,6 +1209,59 @@ def _show_recent_runs():
 # Tab 2 — Label printer
 # =============================================================================
 
+def _ship_to_picker(key: str) -> dict | None:
+    """Who the boxes go to. Returns None (no recipient), or
+    {client_name, address_label, address, id, save}; save=True for a new address
+    the user wants kept (stored by _finish_ship_to once the labels are made)."""
+    NONE, OTHER = "— Sin destinatario —", "➕ Otra dirección…"
+    saved   = db.get_delivery_addresses()
+    clients = sorted({a["client_name"] for a in saved})
+    choice  = st.selectbox("Entregar a (cliente)", [NONE] + clients + [OTHER], key=f"{key}_client",
+                           help="Aparece en la parte superior de la etiqueta, para el transportista.")
+    if choice == NONE:
+        return None
+
+    if choice != OTHER:
+        options = [a for a in saved if a["client_name"] == choice]
+        options.sort(key=lambda a: str(a.get("last_used_at") or ""), reverse=True)   # last used first
+        if len(options) > 1:
+            names = [a["address_label"] for a in options]
+            picked = options[names.index(st.selectbox("Dirección de entrega", names, key=f"{key}_addr"))]
+        else:
+            picked = options[0]
+        st.caption("📍 " + picked["address"].replace("\n", " · "))
+        return {"client_name": picked["client_name"], "address_label": picked["address_label"],
+                "address": picked["address"], "id": picked["id"], "save": False}
+
+    c1, c2 = st.columns(2)
+    name = c1.text_input("Nombre del cliente", key=f"{key}_new_name")
+    label = c2.text_input("Nombre de la dirección", value="Principal", key=f"{key}_new_label",
+                          help="Para distinguir varias direcciones del mismo cliente: «Almacén», «Tienda Salamanca»…")
+    address = st.text_area("Dirección (calle, código postal y ciudad)", key=f"{key}_new_addr", height=90)
+    ready = db.delivery_schema_ready()
+    keep = st.checkbox("Guardar en la lista de direcciones", value=ready, disabled=not ready,
+                       key=f"{key}_new_save",
+                       help=None if ready else "Falta aplicar la migración 2026-12-16_delivery_addresses.sql")
+    if not (name.strip() and address.strip()):
+        return None
+    return {"client_name": name.strip(), "address_label": label.strip() or "Principal",
+            "address": address.strip(), "id": None, "save": keep and ready}
+
+
+def _finish_ship_to(ship_to: dict | None, lote: str, run_id, n_labels: int) -> None:
+    """After the labels are made: keep a new address if asked, and record the print."""
+    if ship_to and ship_to.get("save"):
+        try:
+            saved = db.save_delivery_address(ship_to["client_name"], ship_to["address_label"],
+                                             ship_to["address"])
+            ship_to["id"] = saved.get("id")
+        except Exception as e:
+            st.warning(f"No se pudo guardar la dirección: {e}")
+    if not db.log_label_print(lote, run_id, ship_to, n_labels) and db.delivery_schema_ready() is False:
+        st.caption("ℹ️ El registro de etiquetas no se guarda hasta aplicar la migración "
+                   "`2026-12-16_delivery_addresses.sql`.")
+
+
 def _tab_labels():
     st.markdown("### Generar etiquetas")
     st.caption(
@@ -1324,6 +1377,7 @@ def _label_from_run():
         )
 
     label_w_mm, label_h_mm = _label_size_picker("label_run_size")
+    ship_to = _ship_to_picker("label_run_ship")
 
     if frozen:
         best_before  = raw_date + timedelta(days=int(frozen_days))
@@ -1361,7 +1415,9 @@ def _label_from_run():
                 last_label_units = int(run["quantity"]) % int(units_per_box),
                 label_width_mm   = label_w_mm,
                 label_height_mm  = label_h_mm,
+                ship_to          = ship_to,
             )
+            _finish_ship_to(ship_to, run["lote_number"], run.get("id"), int(n_labels))
             st.download_button(
                 "⬇️ Descargar etiquetas",
                 data=pdf_bytes,
@@ -1462,6 +1518,7 @@ def _label_manual():
     )
 
     label_w_mm, label_h_mm = _label_size_picker("lm_size")
+    ship_to = _ship_to_picker("lm_ship")
 
     if st.button("🏷️ Generar etiquetas PDF", type="primary", key="lm_gen"):
         if not lote.strip():
@@ -1481,7 +1538,9 @@ def _label_manual():
                 last_label_units = 0,  # no quantity known in manual mode
                 label_width_mm   = label_w_mm,
                 label_height_mm  = label_h_mm,
+                ship_to          = ship_to,
             )
+            _finish_ship_to(ship_to, lote.strip(), None, int(n_labels))
             st.download_button(
                 "⬇️ Descargar etiquetas",
                 data=pdf_bytes,
@@ -1671,7 +1730,14 @@ def _generate_labels_pdf(
     storage_text: str | None = None,
     label_width_mm: float = 101.6,
     label_height_mm: float = 152.4,
+    ship_to: dict | None = None,
+    logo_position: str = "beside",
 ) -> bytes:
+    """logo_position (only with a ship_to block): "beside" puts the logo to the right
+    of it, "footer" at the bottom beside the company name, "top" keeps its own band.
+
+    ship_to = {"client_name": str, "address": str} puts an ENTREGAR A block at
+    the very top of each label (the sticker closes the box, so the top faces up)."""
     from reportlab.lib.units import mm
     from reportlab.lib import colors
     from reportlab.pdfgen import canvas as pdfcanvas
@@ -1734,8 +1800,9 @@ def _generate_labels_pdf(
     # One label = one PDF page, sized exactly to the thermal roll so it
     # prints at 100% scale with no cropping.
     LABEL_W = label_width_mm  * mm
-    LABEL_H = label_height_mm * mm
-    PAGE_W, PAGE_H = LABEL_W, LABEL_H
+    OUT_H   = label_height_mm * mm          # the whole sticker
+    LABEL_H = OUT_H                         # reduced below when there is a ship-to block
+    PAGE_W, PAGE_H = LABEL_W, OUT_H
     x0, y0  = 0, 0
 
     PAD       = 4 * mm
@@ -1777,17 +1844,71 @@ def _generate_labels_pdf(
     LH_SECTION = 4.5 * mm
     LH_NAME    = 6.0 * mm
 
+    # ── Ship-to block (top of the sticker) ────────────────────────────────────
+    FS_SHIP_NAME, FS_SHIP_ADDR, FS_SHIP_HEAD = 14.0, 10.5, 8.0
+    ship_name_lines, ship_addr_lines, ship_h = [], [], 0.0
+    has_ship = bool(ship_to and (ship_to.get("client_name") or ship_to.get("address")))
+    logo_mode = logo_position if has_ship else "top"
+    beside_logo_w = 28 * mm if logo_mode == "beside" else 0
+    ship_text_w = CONTENT_W - (beside_logo_w + 3 * mm if beside_logo_w else 0)
+    if has_ship:
+        ship_name_lines = _simple_wrap(c, (ship_to.get("client_name") or "").strip(),
+                                       bold_font, FS_SHIP_NAME, ship_text_w)[:2]
+        for raw in (ship_to.get("address") or "").splitlines():
+            if raw.strip():
+                ship_addr_lines += _simple_wrap(c, raw.strip(), body_font, FS_SHIP_ADDR, ship_text_w)
+        ship_addr_lines = ship_addr_lines[:4]
+        ship_h = (2.5 * mm + 3.5 * mm + len(ship_name_lines) * 5.8 * mm
+                  + len(ship_addr_lines) * 4.5 * mm + 3.2 * mm)
+        if logo_mode == "beside":
+            ship_h = max(ship_h, 20 * mm)             # room for the logo
+        LABEL_H = OUT_H - ship_h
+
     # Header band scales down on shorter labels so the mandatory sections
     # below (ingredients, allergens, storage, footer) keep enough room.
     header_h = max(12 * mm, min(20 * mm, LABEL_H * 0.13))
+    if logo_mode in ("beside", "footer"):
+        header_h = 0                                   # no separate logo band
+
+    def _draw_logo(x, y, w, h):
+        """Logo fitted into the box (x, y, w, h), centred."""
+        try:
+            iw, ih = ImageReader(logo_path).getSize()
+            scale = min(w / iw, h / ih)
+            lw, lh = iw * scale, ih * scale
+            c.drawImage(logo_path, x + (w - lw) / 2, y + (h - lh) / 2, width=lw, height=lh,
+                        mask="auto")
+        except Exception:
+            _draw_centred(c, "Millington Cakes", x, y + h / 2, w, bold_font, 9, dark)
 
     def _draw_bg_and_header():
         """Draw the background, border and header band (logo) for one page."""
         c.setFillColor(bg)
-        c.roundRect(x0, y0, LABEL_W, LABEL_H, 2.5 * mm, fill=1, stroke=0)
+        c.roundRect(x0, y0, LABEL_W, OUT_H, 2.5 * mm, fill=1, stroke=0)
         c.setStrokeColor(border)
         c.setLineWidth(0.6)
-        c.roundRect(x0, y0, LABEL_W, LABEL_H, 2.5 * mm, fill=0, stroke=1)
+        c.roundRect(x0, y0, LABEL_W, OUT_H, 2.5 * mm, fill=0, stroke=1)
+
+        if ship_h:
+            top = y0 + OUT_H
+            yy = top - 2.5 * mm - 2.5 * mm
+            _draw_text(c, "ENTREGAR A:", x0 + PAD, yy, bold_font, FS_SHIP_HEAD, mid)
+            yy -= 3.5 * mm + 2.3 * mm
+            for ln in ship_name_lines:
+                _draw_text(c, ln, x0 + PAD, yy, bold_font, FS_SHIP_NAME, dark)
+                yy -= 5.8 * mm
+            yy += 1.3 * mm
+            for ln in ship_addr_lines:
+                _draw_text(c, ln, x0 + PAD, yy, body_font, FS_SHIP_ADDR, dark)
+                yy -= 4.5 * mm
+            c.setLineWidth(1.4)
+            c.line(x0, top - ship_h, x0 + LABEL_W, top - ship_h)
+            if logo_mode == "beside":
+                _draw_logo(x0 + LABEL_W - PAD - beside_logo_w, top - ship_h + 2.5 * mm,
+                           beside_logo_w, ship_h - 5 * mm)
+
+        if logo_mode in ("beside", "footer"):
+            return                                     # logo is drawn elsewhere
 
         c.setStrokeColor(border)
         c.setLineWidth(0.7)
@@ -1981,6 +2102,8 @@ def _generate_labels_pdf(
                    bold_font, FS_FOOTER, mid)
         _draw_text(c, f"CIF: {COMPANY_CIF}", x0 + PAD, footer_y + 4 * mm,
                    body_font, FS_FOOTER, light)
+        if logo_mode == "footer" and has_logo:
+            _draw_logo(x0 + LABEL_W - PAD - 24 * mm, footer_y + 3 * mm, 24 * mm, 7 * mm)
         addr_lines = _simple_wrap(c, COMPANY_ADDRESS, body_font, FS_FOOTER, CONTENT_W)
         _draw_text(c, addr_lines[0] if addr_lines else COMPANY_ADDRESS,
                    x0 + PAD, footer_y + 1 * mm, body_font, FS_FOOTER, light)

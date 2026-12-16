@@ -2807,6 +2807,80 @@ def describe_changes(changes: dict) -> list[str]:
     return lines
 
 
+# ---- delivery addresses + label prints ---------------------------------------
+
+@st.cache_data(ttl=30, show_spinner=False)
+def delivery_schema_ready() -> bool:
+    """False until migrations/2026-12-16_delivery_addresses.sql has been applied."""
+    try:
+        get_client().table("delivery_addresses").select("id").limit(1).execute()
+        get_client().table("label_prints").select("id").limit(1).execute()
+        return True
+    except Exception:
+        return False
+
+
+def get_delivery_addresses(active_only: bool = True) -> list[dict]:
+    """Saved delivery addresses, by client then address name. [] before the migration."""
+    try:
+        q = get_client().table("delivery_addresses").select("*")
+        if active_only:
+            q = q.eq("active", True)
+        return q.order("client_name").order("address_label").execute().data or []
+    except Exception:
+        return []
+
+
+def save_delivery_address(client_name: str, address_label: str, address: str) -> dict:
+    client_name, address = (client_name or "").strip(), (address or "").strip()
+    address_label = (address_label or "").strip() or "Principal"
+    if not client_name or not address:
+        raise ValueError("Indica el nombre del cliente y la dirección.")
+    rows = get_client().table("delivery_addresses").upsert(
+        {"client_name": client_name, "address_label": address_label,
+         "address": address, "active": True},
+        on_conflict="client_name,address_label",
+    ).execute().data or [{}]
+    return rows[0]
+
+
+def set_delivery_address_active(address_id: str, active: bool) -> None:
+    get_client().table("delivery_addresses").update({"active": active}).eq("id", address_id).execute()
+
+
+def log_label_print(lote: str, run_id: str | None, ship_to: dict | None, n_labels: int) -> bool:
+    """Record that labels were generated for a lote (and for whom). Returns False
+    if it could not be saved; the labels themselves are never blocked by this."""
+    try:
+        ship_to = ship_to or {}
+        get_client().table("label_prints").insert({
+            "lote_number": lote, "production_run_id": str(run_id) if run_id else None,
+            "client_name": ship_to.get("client_name"), "address_label": ship_to.get("address_label"),
+            "address_text": ship_to.get("address"), "n_labels": int(n_labels),
+        }).execute()
+        if ship_to.get("id"):
+            get_client().table("delivery_addresses").update(
+                {"last_used_at": "now()"}).eq("id", ship_to["id"]).execute()
+        return True
+    except Exception:
+        return False
+
+
+def get_all_label_prints() -> list[dict]:
+    """Every label run, oldest first (paged past the API row cap)."""
+    try:
+        sb, page, rows, start = get_client(), 1000, [], 0
+        while True:
+            batch = (sb.table("label_prints").select("*").order("printed_at")
+                       .range(start, start + page - 1).execute().data or [])
+            rows += batch
+            if len(batch) < page:
+                return rows
+            start += page
+    except Exception:
+        return []
+
+
 # ---- staff ------------------------------------------------------------------
 
 def get_staff(active_only: bool = False) -> list[dict]:
